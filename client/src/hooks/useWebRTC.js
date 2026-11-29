@@ -1,6 +1,11 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { getSocket } from '../services/socketService';
-import { ICE_SERVERS, enhanceAudioSDP, getDisplayMediaConstraints, captureLocalFileStream } from '../services/webrtcService';
+import {
+  ICE_SERVERS,
+  enhanceAudioSDP,
+  getDisplayMediaConstraints,
+  captureLocalFileStream,
+} from '../services/webrtcService';
 
 export function useWebRTC({ roomId, userName, isHost }) {
   const [remoteStream, setRemoteStream] = useState(null);
@@ -8,6 +13,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
   const [peerCount, setPeerCount] = useState(0);
   const [isStreaming, setIsStreaming] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState('connecting');
+  const [transcodeProgress, setTranscodeProgress] = useState(0);
 
   const localVideoRef = useRef(null);
   const peerConnectionsRef = useRef(new Map()); // socketId -> RTCPeerConnection
@@ -24,14 +30,13 @@ export function useWebRTC({ roomId, userName, isHost }) {
     socket.emit('join-room', { roomId, userName, isHost });
     setConnectionStatus('connected');
 
-    // 1. Existing users in the room (called for new joiner)
+    // 1. Existing users in the room
     socket.on('all-users', async (existingUsers) => {
       setPeerCount(existingUsers.length);
-      // If viewer joins and host is already present, wait for offer
     });
 
     // 2. A new user joined our room
-    socket.on('user-joined', async ({ socketId, userName: newUserName, isHost: newIsHost }) => {
+    socket.on('user-joined', async ({ socketId }) => {
       setPeerCount((prev) => prev + 1);
 
       // If we are host and already have an active stream, initiate offer to the new viewer
@@ -166,7 +171,6 @@ export function useWebRTC({ roomId, userName, isHost }) {
         await initiatePeerConnection(targetSocketId, stream);
       });
 
-      // Handle stream end when user clicks "Stop Sharing" on browser banner
       stream.getVideoTracks()[0].onended = () => {
         setIsStreaming(false);
         setLocalStream(null);
@@ -176,15 +180,21 @@ export function useWebRTC({ roomId, userName, isHost }) {
     }
   };
 
-  // Start 6GB Local Movie File Mode
+  // Start Direct Local Movie File Mode (MP4 / MKV / WebM)
   const startLocalMovieFile = async (file) => {
     try {
       if (!localVideoRef.current) return;
-      const { stream } = await captureLocalFileStream(file, localVideoRef.current);
+
+      const { stream } = await captureLocalFileStream(
+        file,
+        localVideoRef.current,
+        (progress) => setTranscodeProgress(progress)
+      );
 
       currentStreamRef.current = stream;
       setLocalStream(stream);
       setIsStreaming(true);
+      setTranscodeProgress(100);
 
       localVideoRef.current.play().catch(() => {});
 
@@ -194,6 +204,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
       });
     } catch (err) {
       console.error('Failed to capture local movie stream:', err);
+      setTranscodeProgress(0);
     }
   };
 
@@ -203,6 +214,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
     localVideoRef,
     peerCount,
     isStreaming,
+    transcodeProgress,
     connectionStatus,
     socket: socketRef.current,
     startScreenShare,

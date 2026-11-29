@@ -1,11 +1,29 @@
 import React, { useRef, useState, useEffect } from 'react';
-import { Play, Pause, Volume2, VolumeX, Maximize, Minimize, Sparkles, Radio, Users } from 'lucide-react';
+import {
+  Play,
+  Pause,
+  Volume2,
+  VolumeX,
+  Maximize,
+  Minimize,
+  Sparkles,
+  Radio,
+  Users,
+  RotateCcw,
+  RotateCw,
+} from 'lucide-react';
 import { Button } from './ui/Button';
 import { Badge } from './ui/Badge';
+import { formatTime } from '../utils/formatTime';
 
 /**
  * @file CinemaPlayer.jsx
- * @description Cinema stage video player branded with CineMesh purple/cyan styling.
+ * @description Advanced Cinema Video Player with:
+ * - Interactive Scrubbing Timeline Bar
+ * - ±10s Quick Skip Buttons
+ * - Keyboard Shortcuts (Space = Play/Pause, Arrows = Seek, F = Fullscreen, M = Mute)
+ * - Elapsed & Total Duration Telemetry
+ * - Cross-device iOS Safari video fallback
  */
 export function CinemaPlayer({
   mediaStream,
@@ -13,6 +31,7 @@ export function CinemaPlayer({
   localVideoRef,
   peerCount = 0,
   roomTitle = 'CineMesh Lounge',
+  onHostSeek,
 }) {
   const remoteVideoRef = useRef(null);
   const containerRef = useRef(null);
@@ -22,6 +41,11 @@ export function CinemaPlayer({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const controlsTimeoutRef = useRef(null);
+
+  // Time & Seeking states
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [isSeeking, setIsSeeking] = useState(false);
 
   // Mount incoming remote stream for viewers
   useEffect(() => {
@@ -33,7 +57,33 @@ export function CinemaPlayer({
     }
   }, [mediaStream, isHost]);
 
-  // Fullscreen change listener
+  // Track time updates for local video playback (Host Mode)
+  useEffect(() => {
+    const video = localVideoRef?.current;
+    if (!video || !isHost) return;
+
+    const onTimeUpdate = () => {
+      if (!isSeeking) {
+        setCurrentTime(video.currentTime);
+      }
+    };
+
+    const onLoadedMetadata = () => {
+      setDuration(video.duration || 0);
+    };
+
+    video.addEventListener('timeupdate', onTimeUpdate);
+    video.addEventListener('loadedmetadata', onLoadedMetadata);
+    video.addEventListener('durationchange', onLoadedMetadata);
+
+    return () => {
+      video.removeEventListener('timeupdate', onTimeUpdate);
+      video.removeEventListener('loadedmetadata', onLoadedMetadata);
+      video.removeEventListener('durationchange', onLoadedMetadata);
+    };
+  }, [isHost, localVideoRef, isSeeking]);
+
+  // Fullscreen event listener
   useEffect(() => {
     const handleFullscreenChange = () => {
       const activeFs = !!(
@@ -54,22 +104,35 @@ export function CinemaPlayer({
     };
   }, []);
 
-  // iOS webkit fullscreen event listeners
+  // Keyboard Shortcuts (Space, Arrows, F, M)
   useEffect(() => {
-    const activeVideo = isHost ? localVideoRef?.current : remoteVideoRef.current;
-    if (!activeVideo) return;
+    const handleKeyDown = (e) => {
+      // Ignore if user is typing in a form or chat input
+      if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) {
+        return;
+      }
 
-    const onBegin = () => setIsFullscreen(true);
-    const onEnd = () => setIsFullscreen(false);
-
-    activeVideo.addEventListener('webkitbeginfullscreen', onBegin);
-    activeVideo.addEventListener('webkitendfullscreen', onEnd);
-
-    return () => {
-      activeVideo.removeEventListener('webkitbeginfullscreen', onBegin);
-      activeVideo.removeEventListener('webkitendfullscreen', onEnd);
+      if (e.code === 'Space') {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === 'ArrowLeft') {
+        e.preventDefault();
+        skipTime(-10);
+      } else if (e.code === 'ArrowRight') {
+        e.preventDefault();
+        skipTime(10);
+      } else if (e.code === 'KeyF') {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.code === 'KeyM') {
+        e.preventDefault();
+        toggleMute();
+      }
     };
-  }, [isHost, localVideoRef]);
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isPlaying, isMuted, volume]);
 
   const handleMouseMove = () => {
     setShowControls(true);
@@ -88,6 +151,32 @@ export function CinemaPlayer({
         setIsPlaying(false);
       }
     }
+  };
+
+  const skipTime = (seconds) => {
+    const video = isHost ? localVideoRef?.current : remoteVideoRef.current;
+    if (video && !isNaN(video.duration)) {
+      const newTime = Math.min(Math.max(0, video.currentTime + seconds), video.duration);
+      video.currentTime = newTime;
+      setCurrentTime(newTime);
+      if (onHostSeek) onHostSeek(newTime);
+    }
+  };
+
+  const handleSeekChange = (e) => {
+    const newTime = parseFloat(e.target.value);
+    setCurrentTime(newTime);
+  };
+
+  const handleSeekCommit = (e) => {
+    const newTime = parseFloat(e.target.value);
+    const video = isHost ? localVideoRef?.current : remoteVideoRef.current;
+    if (video) {
+      video.currentTime = newTime;
+      setCurrentTime(newTime);
+      if (onHostSeek) onHostSeek(newTime);
+    }
+    setIsSeeking(false);
   };
 
   const toggleMute = () => {
@@ -126,8 +215,6 @@ export function CinemaPlayer({
         await document.exitFullscreen();
       } else if (document.webkitExitFullscreen) {
         document.webkitExitFullscreen();
-      } else if (document.msExitFullscreen) {
-        document.msExitFullscreen();
       } else if (video && video.webkitExitFullscreen) {
         video.webkitExitFullscreen();
       }
@@ -137,25 +224,17 @@ export function CinemaPlayer({
         if (container && container.requestFullscreen) {
           await container.requestFullscreen();
           setIsFullscreen(true);
-        } else if (container && container.webkitRequestFullscreen) {
-          container.webkitRequestFullscreen();
-          setIsFullscreen(true);
         } else if (video && typeof video.webkitEnterFullscreen === 'function') {
           video.webkitEnterFullscreen();
           setIsFullscreen(true);
-        } else if (video && video.webkitRequestFullscreen) {
-          video.webkitRequestFullscreen();
-          setIsFullscreen(true);
         }
       } catch (err) {
-        console.warn('Fullscreen fallback trigger:', err);
-        if (video && typeof video.webkitEnterFullscreen === 'function') {
-          video.webkitEnterFullscreen();
-          setIsFullscreen(true);
-        }
+        console.warn('Fullscreen trigger failed:', err);
       }
     }
   };
+
+  const progressPercent = duration > 0 ? (currentTime / duration) * 100 : 0;
 
   return (
     <div
@@ -163,7 +242,7 @@ export function CinemaPlayer({
       onMouseMove={handleMouseMove}
       onTouchStart={handleMouseMove}
       onMouseLeave={() => setShowControls(false)}
-      className="relative w-full aspect-video bg-black overflow-hidden shadow-player-stage border border-brand-border group select-none flex items-center justify-center"
+      className="relative w-full aspect-video bg-black rounded-2xl sm:rounded-3xl overflow-hidden shadow-player-stage border border-brand-border group select-none flex items-center justify-center"
     >
       {/* Video Viewport */}
       {isHost ? (
@@ -186,16 +265,16 @@ export function CinemaPlayer({
 
       {/* Standby screen when not broadcasting */}
       {!mediaStream && !localVideoRef?.current?.srcObject && !localVideoRef?.current?.src && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center p-3 sm:p-6 text-center bg-radial from-brand-card/70 to-black pointer-events-none">
-          <div className="w-10 h-10 sm:w-16 sm:h-16 bg-brand-card border border-brand-border flex items-center justify-center text-brand-cyan mb-2 sm:mb-4">
-            <Radio className="w-5 h-5 sm:w-8 sm:h-8 animate-pulse text-brand-cyan" />
+        <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-radial from-brand-card/70 to-black pointer-events-none">
+          <div className="w-16 h-16 rounded-2xl bg-brand-card border border-brand-border flex items-center justify-center text-brand-cyan mb-4 shadow-cyan-glow">
+            <Radio className="w-8 h-8 animate-pulse text-brand-cyan" />
           </div>
-          <h3 className="font-display font-bold text-sm sm:text-lg text-white">
+          <h3 className="font-display font-bold text-lg text-white">
             {isHost ? 'Cinema Stage Ready' : 'Connecting to Stream...'}
           </h3>
-          <p className="hidden min-[420px]:block text-[11px] sm:text-xs text-neutral-400 mt-1 max-w-sm px-2">
+          <p className="text-xs text-neutral-400 mt-1 max-w-sm">
             {isHost
-              ? 'Choose "Screen & System Audio" or select a local 6GB movie file below to begin.'
+              ? 'Choose "Screen & System Audio" or select a local movie file (.mp4 / .mkv) below to begin.'
               : 'Waiting for host broadcast to commence. Audio will stream in 256kbps stereo.'}
           </p>
         </div>
@@ -203,73 +282,148 @@ export function CinemaPlayer({
 
       {/* Top HUD Telemetry Overlay */}
       <div
-        className={`absolute top-0 inset-x-0 p-2.5 sm:p-5 bg-gradient-to-b from-black/90 via-black/40 to-transparent flex items-center justify-between transition-opacity duration-300 pointer-events-none ${
+        className={`absolute top-0 inset-x-0 p-4 sm:p-5 bg-gradient-to-b from-black/90 via-black/40 to-transparent flex items-center justify-between transition-opacity duration-300 pointer-events-none ${
           showControls ? 'opacity-100' : 'opacity-0'
         }`}
       >
         <div className="flex items-center gap-2 pointer-events-auto">
-          <Badge variant="live" icon={Radio}>1080p</Badge>
-          <Badge variant="cyan" icon={Sparkles} className="hidden sm:inline-flex">Stereo 256kbps</Badge>
+          <Badge variant="live" icon={Radio}>1080p 60fps</Badge>
+          <Badge variant="cyan" icon={Sparkles}>Hi-Fi Stereo 256kbps</Badge>
         </div>
 
         <div className="flex items-center gap-2 font-mono text-xs pointer-events-auto">
-          <span className="flex items-center gap-1.5 px-2 sm:px-3 py-1 bg-brand-card/90 border border-brand-border text-neutral-200">
+          <span className="flex items-center gap-1.5 px-3 py-1 bg-brand-card/90 rounded-md border border-brand-border backdrop-blur-md text-neutral-200">
             <Users className="w-3.5 h-3.5 text-brand-cyan" />
-            <span>{peerCount}<span className="hidden sm:inline"> {peerCount === 1 ? 'Peer' : 'Peers'}</span></span>
+            <span>{peerCount} {peerCount === 1 ? 'Peer' : 'Peers'}</span>
           </span>
         </div>
       </div>
 
-      {/* Bottom Control Bar */}
+      {/* Bottom Control Bar & Timeline */}
       <div
-        className={`absolute bottom-0 inset-x-0 p-2 sm:p-5 bg-gradient-to-t from-black/95 via-black/60 to-transparent flex items-center justify-between transition-opacity duration-300 ${
+        className={`absolute bottom-0 inset-x-0 p-4 sm:p-5 bg-gradient-to-t from-black/95 via-black/75 to-transparent flex flex-col gap-3 transition-opacity duration-300 ${
           showControls ? 'opacity-100' : 'opacity-0'
         }`}
       >
-        {/* Play/Pause & Volume Slider */}
-        <div className="flex items-center gap-1.5 sm:gap-4">
-          <Button
-            onClick={togglePlay}
-            variant="ghost"
-            size="sm"
-            className="min-w-11 min-h-11 p-2.5 hover:bg-white/10 text-white"
-            ariaLabel={isPlaying ? 'Pause video' : 'Play video'}
-          >
-            {isPlaying ? <Pause className="w-5 h-5 text-white" /> : <Play className="w-5 h-5 text-white" />}
-          </Button>
+        {/* Timeline Scrubber Bar (Available in Local File Mode) */}
+        {duration > 0 && (
+          <div className="w-full flex items-center gap-3">
+            <span className="font-mono text-[11px] text-brand-cyan w-14 text-right">
+              {formatTime(currentTime)}
+            </span>
 
-          <div className="flex items-center gap-2 bg-black/60 px-2 sm:px-3 py-1.5 border border-brand-border">
-            <button onClick={toggleMute} className="min-w-8 min-h-8 grid place-items-center text-neutral-400 hover:text-white transition" aria-label={isMuted ? 'Unmute' : 'Mute'}>
-              {isMuted || volume === 0 ? <VolumeX className="w-4 h-4 text-red-400" /> : <Volume2 className="w-4 h-4 text-brand-cyan" />}
-            </button>
-            <input
-              type="range"
-              min="0"
-              max="1"
-              step="0.05"
-              value={isMuted ? 0 : volume}
-              onChange={handleVolumeChange}
-              className="hidden min-[430px]:block w-16 sm:w-28 h-1.5 bg-neutral-700 appearance-none cursor-pointer accent-brand-cyan"
-            />
+            <div className="relative flex-1 flex items-center group/scrubber cursor-pointer">
+              {/* Background Bar */}
+              <div className="w-full h-1.5 bg-neutral-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-brand-purple to-brand-cyan transition-all duration-75"
+                  style={{ width: `${progressPercent}%` }}
+                />
+              </div>
+
+              {/* Input Range Thumb */}
+              <input
+                type="range"
+                min="0"
+                max={duration || 100}
+                step="0.5"
+                value={currentTime}
+                onMouseDown={() => setIsSeeking(true)}
+                onTouchStart={() => setIsSeeking(true)}
+                onChange={handleSeekChange}
+                onMouseUp={handleSeekCommit}
+                onTouchEnd={handleSeekCommit}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                title="Seek Timeline"
+              />
+            </div>
+
+            <span className="font-mono text-[11px] text-neutral-400 w-14">
+              {formatTime(duration)}
+            </span>
           </div>
-        </div>
+        )}
 
-        {/* Right side controls */}
-        <div className="flex items-center gap-2">
-          <Button
-            onClick={toggleFullscreen}
-            variant="ghost"
-            size="sm"
-            className="min-w-11 min-h-11 p-2.5 hover:bg-white/10 text-white"
-            title={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
-            ariaLabel={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-          >
-            {isFullscreen ? (
-              <Minimize className="w-5 h-5 text-white" />
-            ) : (
-              <Maximize className="w-5 h-5 text-white" />
+        {/* Playback Controls Row */}
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 sm:gap-3">
+            {/* Play/Pause */}
+            <Button
+              onClick={togglePlay}
+              variant="ghost"
+              size="sm"
+              className="p-2.5 rounded-full hover:bg-white/10 text-white"
+              title="Play/Pause (Space)"
+            >
+              {isPlaying ? <Pause className="w-5 h-5 text-white" /> : <Play className="w-5 h-5 text-white" />}
+            </Button>
+
+            {/* Quick -10s Replay */}
+            {duration > 0 && (
+              <Button
+                onClick={() => skipTime(-10)}
+                variant="ghost"
+                size="sm"
+                className="p-2 rounded-xl hover:bg-white/10 text-neutral-300 hover:text-white"
+                title="Replay 10s (Left Arrow)"
+              >
+                <RotateCcw className="w-4 h-4" />
+                <span className="font-mono text-[10px] hidden sm:inline">-10s</span>
+              </Button>
             )}
-          </Button>
+
+            {/* Quick +10s Forward */}
+            {duration > 0 && (
+              <Button
+                onClick={() => skipTime(10)}
+                variant="ghost"
+                size="sm"
+                className="p-2 rounded-xl hover:bg-white/10 text-neutral-300 hover:text-white"
+                title="Skip 10s (Right Arrow)"
+              >
+                <RotateCw className="w-4 h-4" />
+                <span className="font-mono text-[10px] hidden sm:inline">+10s</span>
+              </Button>
+            )}
+
+            {/* Volume Control */}
+            <div className="flex items-center gap-2 bg-black/60 px-3 py-1.5 rounded-xl border border-brand-border ml-1">
+              <button onClick={toggleMute} className="text-neutral-400 hover:text-white transition" title="Mute (M)">
+                {isMuted || volume === 0 ? (
+                  <VolumeX className="w-4 h-4 text-red-400" />
+                ) : (
+                  <Volume2 className="w-4 h-4 text-brand-cyan" />
+                )}
+              </button>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value={isMuted ? 0 : volume}
+                onChange={handleVolumeChange}
+                className="w-16 sm:w-24 h-1.5 bg-neutral-700 rounded-lg appearance-none cursor-pointer accent-brand-cyan"
+                title="Volume"
+              />
+            </div>
+          </div>
+
+          {/* Right Side: Fullscreen */}
+          <div className="flex items-center gap-2">
+            <Button
+              onClick={toggleFullscreen}
+              variant="ghost"
+              size="sm"
+              className="p-2.5 rounded-xl hover:bg-white/10 text-white"
+              title={isFullscreen ? 'Exit Fullscreen (F)' : 'Enter Fullscreen (F)'}
+            >
+              {isFullscreen ? (
+                <Minimize className="w-5 h-5 text-white" />
+              ) : (
+                <Maximize className="w-5 h-5 text-white" />
+              )}
+            </Button>
+          </div>
         </div>
       </div>
     </div>

@@ -1,9 +1,11 @@
 /**
  * @file mediaCapture.js
- * @description Handles video and audio stream acquisition for both:
+ * @description Handles video and audio stream acquisition for:
  * 1. Desktop & System Audio Screen Share
- * 2. Direct 6GB Local Movie File Streaming (Zero-upload architecture)
+ * 2. Direct Local Movie File Streaming (MP4, WebM, and MKV Wasm remuxing)
  */
+
+import { remuxMkvToMp4 } from './mkvTranscoder';
 
 /**
  * Returns DisplayMedia constraints configured for:
@@ -31,24 +33,41 @@ export function getDisplayMediaConstraints() {
 }
 
 /**
- * Streams a local 6GB+ movie file directly into WebRTC:
- * - Uses URL.createObjectURL() to create an in-memory pointer without loading 6GB into RAM.
+ * Streams a local movie file directly into WebRTC:
+ * - If file is .mkv, optionally passes through Wasm remuxing if native playback is unsupported.
  * - Extracts live decoded frames & audio output via HTMLMediaElement.captureStream(60).
- * - Zero wait time, zero cloud egress costs!
  * 
  * @param {File} file - Local movie file (.mp4, .mkv, .webm)
  * @param {HTMLVideoElement} videoElement - Reference to player video tag
+ * @param {Function} onProgress - Progress callback for MKV processing
  * @returns {Promise<{ stream: MediaStream, fileUrl: string }>}
  */
-export function captureLocalFileStream(file, videoElement) {
+export async function captureLocalFileStream(file, videoElement, onProgress) {
+  let playableFile = file;
+
+  const isMkv = file.name.toLowerCase().endsWith('.mkv');
+
+  // Check if browser can play MKV natively; if not, use Wasm remuxer
+  if (isMkv && !videoElement.canPlayType('video/x-matroska')) {
+    try {
+      if (onProgress) onProgress(10);
+      const remuxedBlob = await remuxMkvToMp4(file, onProgress);
+      playableFile = new File([remuxedBlob], file.name.replace(/\.mkv$/i, '.mp4'), {
+        type: 'video/mp4',
+      });
+    } catch (wasmErr) {
+      console.warn('Wasm remuxing fallback to direct blob load:', wasmErr);
+      // Fallback: try loading directly in case Chrome has partial Matroska support
+    }
+  }
+
   return new Promise((resolve, reject) => {
     try {
-      const fileUrl = URL.createObjectURL(file);
+      const fileUrl = URL.createObjectURL(playableFile);
       videoElement.src = fileUrl;
       videoElement.load();
 
       videoElement.onloadedmetadata = () => {
-        // captureStream(60) grabs the rendered frames at 60 FPS
         const stream = videoElement.captureStream
           ? videoElement.captureStream(60)
           : videoElement.mozCaptureStream(60);
