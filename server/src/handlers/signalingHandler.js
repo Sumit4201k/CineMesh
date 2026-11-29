@@ -1,18 +1,14 @@
 /**
  * @file signalingHandler.js
  * @description Handles WebRTC SDP offers, SDP answers, ICE candidates,
- * room join events, chat messages, and socket disconnect cleanup.
- * 
- * WEBRTC DATA FLOW:
- * 1. Join Room: User connects to a room code; server introduces peers.
- * 2. Offer: Host generates SDP description (1080p, 256kbps stereo) and sends it here.
- *    Server forwards it directly to the target viewer's socket.
- * 3. Answer: Viewer sets remote description, creates SDP answer, and server routes it back to host.
- * 4. ICE Candidates: Both computers discover network paths (IP:Port via STUN) and exchange them.
- * 5. Direct Stream: Once ICE connects, media flows directly between browsers; server is idle.
+ * room join events, chat messages, playback sync control (Co-op/Decentralized Play/Pause),
+ * and socket disconnect cleanup.
  */
 
 const { roomStore } = require('../stores/roomStore');
+
+// In-memory map of roomId -> { coopControlEnabled: boolean }
+const roomSettings = new Map();
 
 function registerSignalingHandlers(io, socket) {
   // ==========================================
@@ -22,11 +18,18 @@ function registerSignalingHandlers(io, socket) {
     socket.join(roomId);
     socket.data = { roomId, userName, isHost };
 
+    if (!roomSettings.has(roomId)) {
+      roomSettings.set(roomId, { coopControlEnabled: true });
+    }
+
     // Register user in store and get other peers already waiting in the lounge
     const existingUserIds = roomStore.addUser(roomId, socket.id, { userName, isHost });
 
     // Tell the newly joined user about everyone already in the room
     socket.emit('all-users', existingUserIds);
+
+    // Send current room settings (co-op mode state)
+    socket.emit('room-settings-update', roomSettings.get(roomId));
 
     // Notify other peers in the room that a new participant has arrived
     socket.to(roomId).emit('user-joined', {
@@ -67,7 +70,41 @@ function registerSignalingHandlers(io, socket) {
   });
 
   // ==========================================
-  // 5. ROOM CHAT RELAY
+  // 5. DECENTRALIZED CO-OP PLAYBACK SYNC & PERMISSIONS
+  // ==========================================
+  // Host updates co-op permission toggle (allow/disallow viewers to pause/play)
+  socket.on('toggle-coop-control', ({ roomId, enabled }) => {
+    if (socket.data?.isHost) {
+      const settings = roomSettings.get(roomId) || {};
+      settings.coopControlEnabled = !!enabled;
+      roomSettings.set(roomId, settings);
+      io.to(roomId).emit('room-settings-update', settings);
+    }
+  });
+
+  // Viewer or Host requests a play/pause action
+  socket.on('request-playback-sync', ({ roomId, action, seekTime }) => {
+    const settings = roomSettings.get(roomId) || { coopControlEnabled: true };
+    const isHost = socket.data?.isHost;
+
+    // Allowed if user is host OR if co-op control is enabled
+    if (isHost || settings.coopControlEnabled) {
+      io.to(roomId).emit('playback-sync-broadcast', {
+        action, // 'play' | 'pause' | 'seek'
+        seekTime,
+        senderName: socket.data?.userName || 'A viewer',
+        senderSocketId: socket.id,
+        timestamp: Date.now(),
+      });
+    } else {
+      socket.emit('playback-sync-rejected', {
+        reason: 'Host has locked playback control for viewers.',
+      });
+    }
+  });
+
+  // ==========================================
+  // 6. ROOM CHAT RELAY
   // ==========================================
   socket.on('chat-message', ({ roomId, message, senderName, timestamp }) => {
     io.to(roomId).emit('chat-message', {
@@ -79,14 +116,17 @@ function registerSignalingHandlers(io, socket) {
   });
 
   // ==========================================
-  // 6. DISCONNECTION & CLEANUP
+  // 7. DISCONNECTION & CLEANUP
   // ==========================================
   socket.on('disconnect', () => {
     const roomId = socket.data?.roomId;
     if (roomId) {
-      roomStore.removeUser(roomId, socket.id);
-      // Notify remaining peers in the room that this user left
-      socket.to(roomId).emit('user-left', socket.id);
+      const isEmpty = roomStore.removeUser(roomId, socket.id);
+      if (isEmpty) {
+        roomSettings.delete(roomId);
+      } else {
+        socket.to(roomId).emit('user-left', socket.id);
+      }
     }
   });
 }

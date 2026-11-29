@@ -1,14 +1,22 @@
 import React, { useRef, useState } from 'react';
-import { Monitor, Film, CheckCircle2, HardDrive, Loader2 } from 'lucide-react';
+import { Monitor, Film, CheckCircle2, HardDrive, Loader2, Users2, ShieldAlert } from 'lucide-react';
 import { Button } from './ui/Button';
 
 /**
  * @file HostControls.jsx
- * @description Broadcaster console with support for:
+ * @description Broadcaster console with:
+ * - Decentralized Co-Op Permission Toggle (Allow/Disallow Viewers to Pause/Play)
  * - 1080p Screen & System Audio share
- * - Direct Local Movie File (MP4, WebM, and MKV) with client-side Wasm transcoding progress indicator
+ * - Direct Local Movie File (MP4, WebM, and MKV) with Wasm remuxing
  */
-export function HostControls({ onStartScreenShare, onSelectMovieFile, isStreaming, transcodeProgress }) {
+export function HostControls({
+  onStartScreenShare,
+  onSelectMovieFile,
+  isStreaming,
+  transcodeProgress,
+  coopControlEnabled = true,
+  onToggleCoopControl,
+}) {
   const fileInputRef = useRef(null);
   const [selectedFileName, setSelectedFileName] = useState('');
 
@@ -22,7 +30,7 @@ export function HostControls({ onStartScreenShare, onSelectMovieFile, isStreamin
 
   return (
     <div className="bg-brand-card/90 border border-brand-border rounded-2xl sm:rounded-3xl p-5 sm:p-6 shadow-tactile-card backdrop-blur-xl">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
         <div>
           <div className="flex items-center gap-2">
             <h2 className="font-display font-bold text-lg text-white">
@@ -37,6 +45,32 @@ export function HostControls({ onStartScreenShare, onSelectMovieFile, isStreamin
           <p className="text-xs text-neutral-400 mt-1">
             Choose a stream source. Media streams directly peer-to-peer at 1080p60 with zero cloud compression.
           </p>
+        </div>
+
+        {/* Co-op Playback Permission Switch */}
+        <div className="flex items-center gap-2.5 bg-brand-canvas px-3.5 py-2 rounded-xl border border-brand-border">
+          <Users2 className={`w-4 h-4 ${coopControlEnabled ? 'text-brand-cyan' : 'text-neutral-500'}`} />
+          <div className="flex flex-col">
+            <span className="text-xs font-semibold text-neutral-200">
+              Co-Op Playback
+            </span>
+            <span className="text-[10px] text-neutral-400">
+              {coopControlEnabled ? 'Viewers can pause/play' : 'Host controls only'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onToggleCoopControl && onToggleCoopControl(!coopControlEnabled)}
+            className={`ml-2 relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
+              coopControlEnabled ? 'bg-brand-purple' : 'bg-neutral-800'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
+                coopControlEnabled ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
         </div>
       </div>
 

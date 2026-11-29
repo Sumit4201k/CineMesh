@@ -15,6 +15,11 @@ export function useWebRTC({ roomId, userName, isHost }) {
   const [connectionStatus, setConnectionStatus] = useState('connecting');
   const [transcodeProgress, setTranscodeProgress] = useState(0);
 
+  // Decentralized Co-Op State
+  const [coopControlEnabled, setCoopControlEnabled] = useState(true);
+  const [syncToast, setSyncToast] = useState(null);
+  const [floatingChatMessages, setFloatingChatMessages] = useState([]);
+
   const localVideoRef = useRef(null);
   const peerConnectionsRef = useRef(new Map()); // socketId -> RTCPeerConnection
   const currentStreamRef = useRef(null);
@@ -35,7 +40,14 @@ export function useWebRTC({ roomId, userName, isHost }) {
       setPeerCount(existingUsers.length);
     });
 
-    // 2. A new user joined our room
+    // 2. Room settings update (Co-op permission toggle)
+    socket.on('room-settings-update', (settings) => {
+      if (typeof settings?.coopControlEnabled === 'boolean') {
+        setCoopControlEnabled(settings.coopControlEnabled);
+      }
+    });
+
+    // 3. A new user joined our room
     socket.on('user-joined', async ({ socketId }) => {
       setPeerCount((prev) => prev + 1);
 
@@ -45,7 +57,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
       }
     });
 
-    // 3. Receive SDP Offer (Viewer side)
+    // 4. Receive SDP Offer (Viewer side)
     socket.on('offer', async ({ senderSocketId, sdp }) => {
       let pc = peerConnectionsRef.current.get(senderSocketId);
       if (!pc) {
@@ -64,7 +76,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
       });
     });
 
-    // 4. Receive SDP Answer (Host side)
+    // 5. Receive SDP Answer (Host side)
     socket.on('answer', async ({ senderSocketId, sdp }) => {
       const pc = peerConnectionsRef.current.get(senderSocketId);
       if (pc) {
@@ -72,7 +84,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
       }
     });
 
-    // 5. Receive ICE Candidate
+    // 6. Receive ICE Candidate
     socket.on('ice-candidate', async ({ senderSocketId, candidate }) => {
       const pc = peerConnectionsRef.current.get(senderSocketId);
       if (pc && candidate) {
@@ -84,7 +96,37 @@ export function useWebRTC({ roomId, userName, isHost }) {
       }
     });
 
-    // 6. User left
+    // 7. Decentralized Playback Synchronization
+    socket.on('playback-sync-broadcast', ({ action, seekTime, senderName, senderSocketId }) => {
+      const isMe = senderSocketId === socket.id;
+      const targetVideo = isHost ? localVideoRef.current : null;
+
+      if (action === 'pause') {
+        if (targetVideo) targetVideo.pause();
+        setSyncToast({ message: `Paused by ${isMe ? 'you' : senderName}`, type: 'pause' });
+      } else if (action === 'play') {
+        if (targetVideo) targetVideo.play().catch(() => {});
+        setSyncToast({ message: `Resumed by ${isMe ? 'you' : senderName}`, type: 'play' });
+      } else if (action === 'seek' && typeof seekTime === 'number') {
+        if (targetVideo) targetVideo.currentTime = seekTime;
+        setSyncToast({ message: `Seeked by ${isMe ? 'you' : senderName}`, type: 'seek' });
+      }
+
+      setTimeout(() => setSyncToast(null), 3000);
+    });
+
+    // Playback sync rejection
+    socket.on('playback-sync-rejected', ({ reason }) => {
+      setSyncToast({ message: reason, type: 'error' });
+      setTimeout(() => setSyncToast(null), 3000);
+    });
+
+    // 8. In-Player Live Chat Overlay Pop-up
+    socket.on('chat-message', (msg) => {
+      setFloatingChatMessages((prev) => [...prev.slice(-2), { ...msg, id: Date.now() + Math.random() }]);
+    });
+
+    // 9. User left
     socket.on('user-left', (leftSocketId) => {
       setPeerCount((prev) => Math.max(0, prev - 1));
       const pc = peerConnectionsRef.current.get(leftSocketId);
@@ -98,10 +140,14 @@ export function useWebRTC({ roomId, userName, isHost }) {
       peerConnectionsRef.current.forEach((pc) => pc.close());
       peerConnectionsRef.current.clear();
       socket.off('all-users');
+      socket.off('room-settings-update');
       socket.off('user-joined');
       socket.off('offer');
       socket.off('answer');
       socket.off('ice-candidate');
+      socket.off('playback-sync-broadcast');
+      socket.off('playback-sync-rejected');
+      socket.off('chat-message');
       socket.off('user-left');
     };
   }, [roomId, userName, isHost]);
@@ -136,7 +182,6 @@ export function useWebRTC({ roomId, userName, isHost }) {
       peerConnectionsRef.current.set(targetSocketId, pc);
     }
 
-    // Add media tracks
     stream.getTracks().forEach((track) => {
       pc.addTrack(track, stream);
     });
@@ -166,7 +211,6 @@ export function useWebRTC({ roomId, userName, isHost }) {
         localVideoRef.current.play().catch(() => {});
       }
 
-      // Broadcast tracks to all currently connected peers
       peerConnectionsRef.current.forEach(async (pc, targetSocketId) => {
         await initiatePeerConnection(targetSocketId, stream);
       });
@@ -180,7 +224,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
     }
   };
 
-  // Start Direct Local Movie File Mode (MP4 / MKV / WebM)
+  // Start Direct Local Movie File Mode
   const startLocalMovieFile = async (file) => {
     try {
       if (!localVideoRef.current) return;
@@ -198,13 +242,33 @@ export function useWebRTC({ roomId, userName, isHost }) {
 
       localVideoRef.current.play().catch(() => {});
 
-      // Broadcast tracks to all currently connected peers
       peerConnectionsRef.current.forEach(async (pc, targetSocketId) => {
         await initiatePeerConnection(targetSocketId, stream);
       });
     } catch (err) {
       console.error('Failed to capture local movie stream:', err);
       setTranscodeProgress(0);
+    }
+  };
+
+  // Trigger Playback Synchronization (Host or permitted Joiner)
+  const triggerPlaybackSync = (action, seekTime) => {
+    if (socketRef.current) {
+      socketRef.current.emit('request-playback-sync', {
+        roomId,
+        action,
+        seekTime,
+      });
+    }
+  };
+
+  // Host toggles co-op control permission
+  const toggleCoopControl = (enabled) => {
+    if (isHost && socketRef.current) {
+      socketRef.current.emit('toggle-coop-control', {
+        roomId,
+        enabled,
+      });
     }
   };
 
@@ -215,9 +279,14 @@ export function useWebRTC({ roomId, userName, isHost }) {
     peerCount,
     isStreaming,
     transcodeProgress,
+    coopControlEnabled,
+    syncToast,
+    floatingChatMessages,
     connectionStatus,
     socket: socketRef.current,
     startScreenShare,
     startLocalMovieFile,
+    triggerPlaybackSync,
+    toggleCoopControl,
   };
 }

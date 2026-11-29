@@ -9,7 +9,11 @@ import { Button } from './components/ui/Button';
 
 /**
  * @file App.jsx
- * @description CineMesh Theater Experience with advanced seeking, MKV support, and brand styling.
+ * @description CineMesh Theater Experience with:
+ * - Decentralized Co-Op Play/Pause controls
+ * - In-Player Floating Message Popups
+ * - Host Co-Op Permission Toggle
+ * - MKV Wasm Support
  */
 export default function App() {
   const [session, setSession] = useState(null);
@@ -36,9 +40,14 @@ export default function App() {
     peerCount,
     isStreaming,
     transcodeProgress,
+    coopControlEnabled,
+    syncToast,
+    floatingChatMessages,
     socket,
     startScreenShare,
     startLocalMovieFile,
+    triggerPlaybackSync,
+    toggleCoopControl,
   } = useWebRTC(session || {});
 
   const handleCopyLink = () => {
@@ -118,6 +127,10 @@ export default function App() {
             localVideoRef={localVideoRef}
             peerCount={peerCount}
             roomTitle={session.roomId}
+            coopControlEnabled={coopControlEnabled}
+            onTriggerSync={triggerPlaybackSync}
+            syncToast={syncToast}
+            floatingChatMessages={floatingChatMessages}
           />
 
           {session.isHost && (
@@ -126,6 +139,8 @@ export default function App() {
               onSelectMovieFile={startLocalMovieFile}
               isStreaming={isStreaming}
               transcodeProgress={transcodeProgress}
+              coopControlEnabled={coopControlEnabled}
+              onToggleCoopControl={toggleCoopControl}
             />
           )}
         </div>
