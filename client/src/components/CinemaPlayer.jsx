@@ -15,6 +15,10 @@ import {
   MessageSquare,
   Bell,
   BellOff,
+  Mic,
+  MicOff,
+  ShieldCheck,
+  Headphones,
 } from 'lucide-react';
 import { Button } from './ui/Button';
 import { Badge } from './ui/Badge';
@@ -23,11 +27,10 @@ import { formatTime } from '../utils/formatTime';
 /**
  * @file CinemaPlayer.jsx
  * @description Advanced Cinema Video Player with:
- * - Decentralized Play/Pause (Joiners can pause/play if co-op is enabled)
- * - In-Player Floating Message Toasts (Overlay popups during fullscreen/theatre)
- * - Sync Toast Overlay ("Paused by Alex", "Resumed by Sam")
- * - Interactive Scrubbing Timeline Bar
- * - Quick ±10s Skip Buttons & Keyboard Shortcuts
+ * - Dual Audio Tracks: Movie Audio (Stereo 256kbps) + Voice Call Mic (AEC Mono)
+ * - Jitter Buffer Tuning (Option A playoutDelayHint)
+ * - Decentralized Play/Pause & Scrubbing Timeline
+ * - In-Player Floating Message Toasts
  */
 export function CinemaPlayer({
   mediaStream,
@@ -40,15 +43,23 @@ export function CinemaPlayer({
   onTriggerSync,
   syncToast,
   floatingChatMessages = [],
+  isVoiceActive = false,
+  isMicMuted = true,
+  onToggleVoice,
+  remoteVoiceStreams = new Map(),
+  bufferDelay = 2.0,
+  onUpdateBufferDelay,
 }) {
   const remoteVideoRef = useRef(null);
   const containerRef = useRef(null);
+  const voiceAudiosRef = useRef(new Map());
   const [isPlaying, setIsPlaying] = useState(true);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
   const [showChatPopups, setShowChatPopups] = useState(true);
+  const [showBufferMenu, setShowBufferMenu] = useState(false);
   const controlsTimeoutRef = useRef(null);
 
   // Time & Seeking states
@@ -65,6 +76,22 @@ export function CinemaPlayer({
       });
     }
   }, [mediaStream, isHost]);
+
+  // Handle remote voice chat audio elements (plays friends' voices)
+  useEffect(() => {
+    remoteVoiceStreams.forEach((stream, socketId) => {
+      let audioEl = voiceAudiosRef.current.get(socketId);
+      if (!audioEl) {
+        audioEl = new Audio();
+        audioEl.autoplay = true;
+        voiceAudiosRef.current.set(socketId, audioEl);
+      }
+      if (audioEl.srcObject !== stream) {
+        audioEl.srcObject = stream;
+        audioEl.play().catch(() => {});
+      }
+    });
+  }, [remoteVoiceStreams]);
 
   // Track time updates for local video playback (Host Mode)
   useEffect(() => {
@@ -143,12 +170,15 @@ export function CinemaPlayer({
       } else if (e.code === 'KeyM') {
         e.preventDefault();
         toggleMute();
+      } else if (e.code === 'KeyV' && onToggleVoice) {
+        e.preventDefault();
+        onToggleVoice();
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isPlaying, isMuted, volume, isHost, coopControlEnabled]);
+  }, [isPlaying, isMuted, volume, isHost, coopControlEnabled, isVoiceActive, isMicMuted]);
 
   const handleMouseMove = () => {
     setShowControls(true);
@@ -156,11 +186,6 @@ export function CinemaPlayer({
     controlsTimeoutRef.current = setTimeout(() => setShowControls(false), 3500);
   };
 
-  /**
-   * Play/Pause handler supporting decentralized control:
-   * - Host directly toggles local video and broadcasts sync
-   * - Permitted Joiner sends sync request to host over signaling
-   */
   const togglePlay = () => {
     if (isHost) {
       const video = localVideoRef?.current;
@@ -176,7 +201,6 @@ export function CinemaPlayer({
         }
       }
     } else {
-      // Joiner Mode: Check co-op permission
       if (coopControlEnabled) {
         const nextAction = isPlaying ? 'pause' : 'play';
         setIsPlaying(!isPlaying);
@@ -195,8 +219,6 @@ export function CinemaPlayer({
       setCurrentTime(newTime);
       if (onHostSeek) onHostSeek(newTime);
       if (onTriggerSync) onTriggerSync('seek', newTime);
-    } else if (!isHost && onTriggerSync) {
-      onTriggerSync(seconds > 0 ? 'seek' : 'seek');
     }
   };
 
@@ -255,19 +277,12 @@ export function CinemaPlayer({
         await document.exitFullscreen();
       } else if (document.webkitExitFullscreen) {
         document.webkitExitFullscreen();
-      } else if (document.msExitFullscreen) {
-        document.msExitFullscreen();
-      } else if (video && video.webkitExitFullscreen) {
-        video.webkitExitFullscreen();
       }
       setIsFullscreen(false);
     } else {
       try {
         if (container && container.requestFullscreen) {
           await container.requestFullscreen();
-          setIsFullscreen(true);
-        } else if (container && container.webkitRequestFullscreen) {
-          container.webkitRequestFullscreen();
           setIsFullscreen(true);
         } else if (video && typeof video.webkitEnterFullscreen === 'function') {
           video.webkitEnterFullscreen();
@@ -326,12 +341,14 @@ export function CinemaPlayer({
         </div>
       )}
 
-      {/* Sync Notification Toast Overlay (e.g. "Paused by Alex") */}
+      {/* Sync Notification Toast Overlay */}
       {syncToast && (
         <div className="absolute top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none animate-bounce">
           <div className={`px-4 py-2 rounded-xl border backdrop-blur-md font-mono text-xs font-semibold shadow-lg flex items-center gap-2 ${
             syncToast.type === 'error'
               ? 'bg-red-500/20 border-red-500/40 text-red-300'
+              : syncToast.type === 'voice'
+              ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-300'
               : 'bg-brand-canvas/90 border-brand-cyan/50 text-brand-cyan'
           }`}>
             <span>{syncToast.message}</span>
@@ -339,7 +356,7 @@ export function CinemaPlayer({
         </div>
       )}
 
-      {/* In-Player Floating Message Toasts (Overlay HUD for Fullscreen & Theatre Mode) */}
+      {/* In-Player Floating Message Toasts */}
       {showChatPopups && floatingChatMessages.length > 0 && (
         <div className="absolute bottom-24 right-5 z-30 flex flex-col gap-2 max-w-xs pointer-events-none">
           {floatingChatMessages.map((msg) => (
@@ -369,6 +386,43 @@ export function CinemaPlayer({
         <div className="flex items-center gap-2 pointer-events-auto">
           <Badge variant="live" icon={Radio}>1080p 60fps</Badge>
           <Badge variant="cyan" icon={Sparkles}>Hi-Fi Stereo 256kbps</Badge>
+
+          {/* Jitter Buffer Badge & Quick Toggle (Option A) */}
+          <div className="relative">
+            <button
+              onClick={() => setShowBufferMenu(!showBufferMenu)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono tracking-tight uppercase rounded-md border backdrop-blur-md bg-brand-card/90 text-brand-cyan border-brand-border hover:border-brand-cyan/50 transition"
+              title="Adjust Network Jitter Buffer Delay"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Buffer {bufferDelay}s</span>
+            </button>
+
+            {showBufferMenu && (
+              <div className="absolute top-8 left-0 z-40 bg-brand-card border border-brand-border rounded-xl p-2 shadow-2xl flex flex-col gap-1 w-36 text-xs font-mono">
+                <span className="text-[10px] text-neutral-400 px-2 py-0.5">Jitter Buffer</span>
+                <button
+                  onClick={() => { onUpdateBufferDelay && onUpdateBufferDelay(1.0); setShowBufferMenu(false); }}
+                  className={`px-2 py-1 rounded text-left ${bufferDelay === 1.0 ? 'bg-brand-purple text-white' : 'hover:bg-brand-canvas text-neutral-300'}`}
+                >
+                  1.0s (Fastest)
+                </button>
+                <button
+                  onClick={() => { onUpdateBufferDelay && onUpdateBufferDelay(2.0); setShowBufferMenu(false); }}
+                  className={`px-2 py-1 rounded text-left ${bufferDelay === 2.0 ? 'bg-brand-purple text-white' : 'hover:bg-brand-canvas text-neutral-300'}`}
+                >
+                  2.0s (Balanced)
+                </button>
+                <button
+                  onClick={() => { onUpdateBufferDelay && onUpdateBufferDelay(3.5); setShowBufferMenu(false); }}
+                  className={`px-2 py-1 rounded text-left ${bufferDelay === 3.5 ? 'bg-brand-purple text-white' : 'hover:bg-brand-canvas text-neutral-300'}`}
+                >
+                  3.5s (Smooth Wi-Fi)
+                </button>
+              </div>
+            )}
+          </div>
+
           {!canControlPlayback && (
             <Badge variant="neutral" icon={Lock} className="text-neutral-400">
               Host Controls Only
@@ -377,6 +431,34 @@ export function CinemaPlayer({
         </div>
 
         <div className="flex items-center gap-2 font-mono text-xs pointer-events-auto">
+          {/* Voice Call Mic Toggle */}
+          <button
+            onClick={onToggleVoice}
+            className={`p-1.5 rounded-lg border transition flex items-center gap-1.5 px-2.5 ${
+              isVoiceActive && !isMicMuted
+                ? 'bg-emerald-600/30 border-emerald-500 text-emerald-300 shadow-sm'
+                : isVoiceActive && isMicMuted
+                ? 'bg-amber-600/30 border-amber-500 text-amber-300'
+                : 'bg-brand-card/90 border-brand-border text-neutral-400 hover:text-brand-cyan'
+            }`}
+            title={
+              !isVoiceActive
+                ? 'Join Voice Call (Key V)'
+                : isMicMuted
+                ? 'Unmute Mic (Key V)'
+                : 'Mute Mic (Key V)'
+            }
+          >
+            {isVoiceActive && !isMicMuted ? (
+              <Mic className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <MicOff className="w-3.5 h-3.5 text-neutral-400" />
+            )}
+            <span className="text-[10px] font-bold">
+              {!isVoiceActive ? 'Voice Call' : isMicMuted ? 'Muted' : 'Speaking'}
+            </span>
+          </button>
+
           {/* Chat Popups Toggle */}
           <button
             onClick={() => setShowChatPopups(!showChatPopups)}
@@ -441,7 +523,7 @@ export function CinemaPlayer({
         {/* Playback Controls Row */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 sm:gap-3">
-            {/* Play/Pause Button (Decentralized Co-Op Support) */}
+            {/* Play/Pause Button */}
             <Button
               onClick={togglePlay}
               disabled={!canControlPlayback}

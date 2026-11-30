@@ -4,16 +4,16 @@ import { CinemaPlayer } from './components/CinemaPlayer';
 import { HostControls } from './components/HostControls';
 import { Chat } from './components/Chat';
 import { useWebRTC } from './hooks/useWebRTC';
-import { LogOut, Copy, Check } from 'lucide-react';
+import { LogOut, Copy, Check, Headphones, Mic } from 'lucide-react';
 import { Button } from './components/ui/Button';
 
 /**
  * @file App.jsx
  * @description CineMesh Theater Experience with:
- * - Decentralized Co-Op Play/Pause controls
+ * - Dual-Track Lossless Movie Audio + Voice Call
+ * - Option A Jitter Buffer Playout Delay Tuning
+ * - Decentralized Co-Op Play/Pause
  * - In-Player Floating Message Popups
- * - Host Co-Op Permission Toggle
- * - MKV Wasm Support
  */
 export default function App() {
   const [session, setSession] = useState(null);
@@ -43,11 +43,17 @@ export default function App() {
     coopControlEnabled,
     syncToast,
     floatingChatMessages,
+    isVoiceActive,
+    isMicMuted,
+    remoteVoiceStreams,
+    bufferDelay,
     socket,
     startScreenShare,
     startLocalMovieFile,
     triggerPlaybackSync,
     toggleCoopControl,
+    toggleVoiceCall,
+    updateBufferDelay,
   } = useWebRTC(session || {});
 
   const handleCopyLink = () => {
@@ -86,6 +92,14 @@ export default function App() {
 
         {/* Room Code & Header Actions */}
         <div className="flex items-center gap-2 sm:gap-3">
+          {/* Headphone Advisory when Voice is Active */}
+          {isVoiceActive && (
+            <div className="hidden md:flex items-center gap-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/30 rounded-xl text-[11px] font-mono text-emerald-300">
+              <Headphones className="w-3.5 h-3.5" />
+              <span>Headphones Recommended</span>
+            </div>
+          )}
+
           <div className="hidden sm:flex items-center gap-2 px-3 py-1.5 bg-brand-card/90 border border-brand-border rounded-xl text-xs font-mono">
             <span className="text-neutral-500">ROOM:</span>
             <span className="font-semibold text-brand-cyan">{session.roomId}</span>
@@ -131,6 +145,12 @@ export default function App() {
             onTriggerSync={triggerPlaybackSync}
             syncToast={syncToast}
             floatingChatMessages={floatingChatMessages}
+            isVoiceActive={isVoiceActive}
+            isMicMuted={isMicMuted}
+            onToggleVoice={toggleVoiceCall}
+            remoteVoiceStreams={remoteVoiceStreams}
+            bufferDelay={bufferDelay}
+            onUpdateBufferDelay={updateBufferDelay}
           />
 
           {session.isHost && (

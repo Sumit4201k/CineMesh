@@ -5,6 +5,8 @@ import {
   enhanceAudioSDP,
   getDisplayMediaConstraints,
   captureLocalFileStream,
+  getVoiceMicrophoneConstraints,
+  applyJitterBufferDelay,
 } from '../services/webrtcService';
 
 export function useWebRTC({ roomId, userName, isHost }) {
@@ -20,9 +22,18 @@ export function useWebRTC({ roomId, userName, isHost }) {
   const [syncToast, setSyncToast] = useState(null);
   const [floatingChatMessages, setFloatingChatMessages] = useState([]);
 
+  // Voice Chat (Call) State
+  const [isMicMuted, setIsMicMuted] = useState(true);
+  const [isVoiceActive, setIsVoiceActive] = useState(false);
+  const [remoteVoiceStreams, setRemoteVoiceStreams] = useState(new Map()); // socketId -> MediaStream
+
+  // Jitter Buffer State (Option A)
+  const [bufferDelay, setBufferDelay] = useState(2.0); // 2.0s buffer default
+
   const localVideoRef = useRef(null);
   const peerConnectionsRef = useRef(new Map()); // socketId -> RTCPeerConnection
   const currentStreamRef = useRef(null);
+  const micStreamRef = useRef(null);
   const socketRef = useRef(null);
 
   // Initialize socket & WebRTC room
@@ -40,24 +51,27 @@ export function useWebRTC({ roomId, userName, isHost }) {
       setPeerCount(existingUsers.length);
     });
 
-    // 2. Room settings update (Co-op permission toggle)
+    // 2. Room settings update
     socket.on('room-settings-update', (settings) => {
       if (typeof settings?.coopControlEnabled === 'boolean') {
         setCoopControlEnabled(settings.coopControlEnabled);
       }
     });
 
-    // 3. A new user joined our room
+    // 3. User joined
     socket.on('user-joined', async ({ socketId }) => {
       setPeerCount((prev) => prev + 1);
 
-      // If we are host and already have an active stream, initiate offer to the new viewer
+      // If we are host and streaming, initiate offer to the new viewer
       if (isHost && currentStreamRef.current) {
-        await initiatePeerConnection(socketId, currentStreamRef.current);
+        await initiatePeerConnection(socketId, currentStreamRef.current, micStreamRef.current);
+      } else if (micStreamRef.current) {
+        // If not streaming video but mic is active, initiate voice stream
+        await initiatePeerConnection(socketId, null, micStreamRef.current);
       }
     });
 
-    // 4. Receive SDP Offer (Viewer side)
+    // 4. Receive SDP Offer
     socket.on('offer', async ({ senderSocketId, sdp }) => {
       let pc = peerConnectionsRef.current.get(senderSocketId);
       if (!pc) {
@@ -74,13 +88,17 @@ export function useWebRTC({ roomId, userName, isHost }) {
         targetSocketId: senderSocketId,
         sdp: enhancedAnswerSdp,
       });
+
+      // Apply jitter buffer delay hint to smooth out unstable connections
+      applyJitterBufferDelay(pc, bufferDelay);
     });
 
-    // 5. Receive SDP Answer (Host side)
+    // 5. Receive SDP Answer
     socket.on('answer', async ({ senderSocketId, sdp }) => {
       const pc = peerConnectionsRef.current.get(senderSocketId);
       if (pc) {
         await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
+        applyJitterBufferDelay(pc, bufferDelay);
       }
     });
 
@@ -115,12 +133,6 @@ export function useWebRTC({ roomId, userName, isHost }) {
       setTimeout(() => setSyncToast(null), 3000);
     });
 
-    // Playback sync rejection
-    socket.on('playback-sync-rejected', ({ reason }) => {
-      setSyncToast({ message: reason, type: 'error' });
-      setTimeout(() => setSyncToast(null), 3000);
-    });
-
     // 8. In-Player Live Chat Overlay Pop-up
     socket.on('chat-message', (msg) => {
       setFloatingChatMessages((prev) => [...prev.slice(-2), { ...msg, id: Date.now() + Math.random() }]);
@@ -134,11 +146,19 @@ export function useWebRTC({ roomId, userName, isHost }) {
         pc.close();
         peerConnectionsRef.current.delete(leftSocketId);
       }
+      setRemoteVoiceStreams((prev) => {
+        const next = new Map(prev);
+        next.delete(leftSocketId);
+        return next;
+      });
     });
 
     return () => {
       peerConnectionsRef.current.forEach((pc) => pc.close());
       peerConnectionsRef.current.clear();
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => t.stop());
+      }
       socket.off('all-users');
       socket.off('room-settings-update');
       socket.off('user-joined');
@@ -146,11 +166,10 @@ export function useWebRTC({ roomId, userName, isHost }) {
       socket.off('answer');
       socket.off('ice-candidate');
       socket.off('playback-sync-broadcast');
-      socket.off('playback-sync-rejected');
       socket.off('chat-message');
       socket.off('user-left');
     };
-  }, [roomId, userName, isHost]);
+  }, [roomId, userName, isHost, bufferDelay]);
 
   // PeerConnection Creator
   const createPeerConnection = (targetSocketId) => {
@@ -166,25 +185,46 @@ export function useWebRTC({ roomId, userName, isHost }) {
     };
 
     pc.ontrack = (event) => {
-      if (event.streams && event.streams[0]) {
-        setRemoteStream(event.streams[0]);
+      // Differentiate between movie video/audio track and separate voice call track
+      const incomingStream = event.streams[0];
+      if (!incomingStream) return;
+
+      const hasVideo = incomingStream.getVideoTracks().length > 0;
+      if (hasVideo) {
+        setRemoteStream(incomingStream);
+      } else {
+        // Separate voice track from friend
+        setRemoteVoiceStreams((prev) => new Map(prev).set(targetSocketId, incomingStream));
       }
+
+      // Apply jitter buffer delay hint
+      applyJitterBufferDelay(pc, bufferDelay);
     };
 
     return pc;
   };
 
-  // Host initiates call to a specific viewer
-  const initiatePeerConnection = async (targetSocketId, stream) => {
+  // Host or Peer initiates call with tracks
+  const initiatePeerConnection = async (targetSocketId, movieStream, voiceStream) => {
     let pc = peerConnectionsRef.current.get(targetSocketId);
     if (!pc) {
       pc = createPeerConnection(targetSocketId);
       peerConnectionsRef.current.set(targetSocketId, pc);
     }
 
-    stream.getTracks().forEach((track) => {
-      pc.addTrack(track, stream);
-    });
+    // Add movie stream tracks if available
+    if (movieStream) {
+      movieStream.getTracks().forEach((track) => {
+        pc.addTrack(track, movieStream);
+      });
+    }
+
+    // Add voice microphone stream tracks if available
+    if (voiceStream) {
+      voiceStream.getTracks().forEach((track) => {
+        pc.addTrack(track, voiceStream);
+      });
+    }
 
     const offer = await pc.createOffer();
     const enhancedOfferSdp = enhanceAudioSDP(offer.sdp);
@@ -212,7 +252,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
       }
 
       peerConnectionsRef.current.forEach(async (pc, targetSocketId) => {
-        await initiatePeerConnection(targetSocketId, stream);
+        await initiatePeerConnection(targetSocketId, stream, micStreamRef.current);
       });
 
       stream.getVideoTracks()[0].onended = () => {
@@ -243,7 +283,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
       localVideoRef.current.play().catch(() => {});
 
       peerConnectionsRef.current.forEach(async (pc, targetSocketId) => {
-        await initiatePeerConnection(targetSocketId, stream);
+        await initiatePeerConnection(targetSocketId, stream, micStreamRef.current);
       });
     } catch (err) {
       console.error('Failed to capture local movie stream:', err);
@@ -251,7 +291,52 @@ export function useWebRTC({ roomId, userName, isHost }) {
     }
   };
 
-  // Trigger Playback Synchronization (Host or permitted Joiner)
+  // Toggle Voice Call Microphone (Separate Audio Track with Echo Cancellation)
+  const toggleVoiceCall = async () => {
+    if (!isVoiceActive) {
+      try {
+        const constraints = getVoiceMicrophoneConstraints();
+        const micStream = await navigator.mediaDevices.getUserMedia(constraints);
+
+        micStreamRef.current = micStream;
+        setIsVoiceActive(true);
+        setIsMicMuted(false);
+
+        // Add voice track to all active peer connections
+        peerConnectionsRef.current.forEach(async (pc, targetSocketId) => {
+          await initiatePeerConnection(targetSocketId, currentStreamRef.current, micStream);
+        });
+
+        setSyncToast({ message: 'Voice Call Connected (Headphones Recommended)', type: 'voice' });
+        setTimeout(() => setSyncToast(null), 3500);
+      } catch (err) {
+        console.error('Microphone access denied:', err);
+        setSyncToast({ message: 'Microphone access denied', type: 'error' });
+        setTimeout(() => setSyncToast(null), 3000);
+      }
+    } else {
+      // Toggle mute/unmute
+      if (micStreamRef.current) {
+        const audioTrack = micStreamRef.current.getAudioTracks()[0];
+        if (audioTrack) {
+          audioTrack.enabled = isMicMuted;
+          setIsMicMuted(!isMicMuted);
+        }
+      }
+    }
+  };
+
+  // Update Jitter Buffer Playout Delay Hint (Option A)
+  const updateBufferDelay = (delaySecs) => {
+    setBufferDelay(delaySecs);
+    peerConnectionsRef.current.forEach((pc) => {
+      applyJitterBufferDelay(pc, delaySecs);
+    });
+    setSyncToast({ message: `Jitter Buffer set to ${delaySecs}s`, type: 'buffer' });
+    setTimeout(() => setSyncToast(null), 2500);
+  };
+
+  // Trigger Playback Synchronization
   const triggerPlaybackSync = (action, seekTime) => {
     if (socketRef.current) {
       socketRef.current.emit('request-playback-sync', {
@@ -282,11 +367,17 @@ export function useWebRTC({ roomId, userName, isHost }) {
     coopControlEnabled,
     syncToast,
     floatingChatMessages,
+    isVoiceActive,
+    isMicMuted,
+    remoteVoiceStreams,
+    bufferDelay,
     connectionStatus,
     socket: socketRef.current,
     startScreenShare,
     startLocalMovieFile,
     triggerPlaybackSync,
     toggleCoopControl,
+    toggleVoiceCall,
+    updateBufferDelay,
   };
 }
