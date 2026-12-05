@@ -27,8 +27,9 @@ export function useWebRTC({ roomId, userName, isHost }) {
   const [isVoiceActive, setIsVoiceActive] = useState(false);
   const [remoteVoiceStreams, setRemoteVoiceStreams] = useState(new Map()); // socketId -> MediaStream
 
-  // Jitter Buffer State (Option A)
-  const [bufferDelay, setBufferDelay] = useState(2.0); // 2.0s buffer default
+  // Jitter Buffer State (Option A - capped at safe 2.0s max for 60fps WebRTC)
+  const [bufferDelay, setBufferDelay] = useState(2.0);
+  const bufferDelayRef = useRef(2.0);
 
   const localVideoRef = useRef(null);
   const peerConnectionsRef = useRef(new Map()); // socketId -> RTCPeerConnection
@@ -36,7 +37,12 @@ export function useWebRTC({ roomId, userName, isHost }) {
   const micStreamRef = useRef(null);
   const socketRef = useRef(null);
 
-  // Initialize socket & WebRTC room
+  // Keep bufferDelayRef synced without tearing down connections
+  useEffect(() => {
+    bufferDelayRef.current = bufferDelay;
+  }, [bufferDelay]);
+
+  // Initialize socket & WebRTC room (NEVER depends on bufferDelay!)
   useEffect(() => {
     if (!roomId || !userName) return;
 
@@ -49,6 +55,15 @@ export function useWebRTC({ roomId, userName, isHost }) {
     // 1. Existing users in the room
     socket.on('all-users', async (existingUsers) => {
       setPeerCount(existingUsers.length);
+
+      // If voice is already active, connect to existing peers deterministically
+      if (micStreamRef.current) {
+        for (const targetId of existingUsers) {
+          if (socket.id < targetId) {
+            await initiatePeerConnection(targetId, isHost ? currentStreamRef.current : null, micStreamRef.current);
+          }
+        }
+      }
     });
 
     // 2. Room settings update
@@ -62,21 +77,30 @@ export function useWebRTC({ roomId, userName, isHost }) {
     socket.on('user-joined', async ({ socketId }) => {
       setPeerCount((prev) => prev + 1);
 
-      // If we are host and streaming, initiate offer to the new viewer
       if (isHost && currentStreamRef.current) {
         await initiatePeerConnection(socketId, currentStreamRef.current, micStreamRef.current);
       } else if (micStreamRef.current) {
-        // If not streaming video but mic is active, initiate voice stream
         await initiatePeerConnection(socketId, null, micStreamRef.current);
       }
     });
 
-    // 4. Receive SDP Offer
+    // 4. Receive SDP Offer (with deterministic glare handling for 3+ peer mesh)
     socket.on('offer', async ({ senderSocketId, sdp }) => {
       let pc = peerConnectionsRef.current.get(senderSocketId);
       if (!pc) {
         pc = createPeerConnection(senderSocketId);
         peerConnectionsRef.current.set(senderSocketId, pc);
+      }
+
+      // Handle simultaneous offer glare cleanly
+      if (pc.signalingState !== 'stable') {
+        const isPolite = (socket.id || '') < senderSocketId;
+        if (!isPolite) {
+          return; // Ignore incoming colliding offer; our offer takes precedence
+        }
+        if (typeof pc.setLocalDescription === 'function') {
+          await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+        }
       }
 
       await pc.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp }));
@@ -89,8 +113,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
         sdp: enhancedAnswerSdp,
       });
 
-      // Apply jitter buffer delay hint to smooth out unstable connections
-      applyJitterBufferDelay(pc, bufferDelay);
+      applyJitterBufferDelay(pc, bufferDelayRef.current);
     });
 
     // 5. Receive SDP Answer
@@ -98,7 +121,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
       const pc = peerConnectionsRef.current.get(senderSocketId);
       if (pc) {
         await pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp }));
-        applyJitterBufferDelay(pc, bufferDelay);
+        applyJitterBufferDelay(pc, bufferDelayRef.current);
       }
     });
 
@@ -130,6 +153,12 @@ export function useWebRTC({ roomId, userName, isHost }) {
         setSyncToast({ message: `Seeked by ${isMe ? 'you' : senderName}`, type: 'seek' });
       }
 
+      setTimeout(() => setSyncToast(null), 3000);
+    });
+
+    // Playback sync rejection
+    socket.on('playback-sync-rejected', ({ reason }) => {
+      setSyncToast({ message: reason, type: 'error' });
       setTimeout(() => setSyncToast(null), 3000);
     });
 
@@ -166,10 +195,11 @@ export function useWebRTC({ roomId, userName, isHost }) {
       socket.off('answer');
       socket.off('ice-candidate');
       socket.off('playback-sync-broadcast');
+      socket.off('playback-sync-rejected');
       socket.off('chat-message');
       socket.off('user-left');
     };
-  }, [roomId, userName, isHost, bufferDelay]);
+  }, [roomId, userName, isHost]);
 
   // PeerConnection Creator
   const createPeerConnection = (targetSocketId) => {
@@ -185,26 +215,22 @@ export function useWebRTC({ roomId, userName, isHost }) {
     };
 
     pc.ontrack = (event) => {
-      // Differentiate between movie video/audio track and separate voice call track
-      const incomingStream = event.streams[0];
-      if (!incomingStream) return;
+      const incomingStream = event.streams?.[0] || new MediaStream([event.track]);
+      const hasVideo = incomingStream.getVideoTracks().length > 0 || event.track.kind === 'video';
 
-      const hasVideo = incomingStream.getVideoTracks().length > 0;
       if (hasVideo) {
         setRemoteStream(incomingStream);
       } else {
-        // Separate voice track from friend
         setRemoteVoiceStreams((prev) => new Map(prev).set(targetSocketId, incomingStream));
       }
 
-      // Apply jitter buffer delay hint
-      applyJitterBufferDelay(pc, bufferDelay);
+      applyJitterBufferDelay(pc, bufferDelayRef.current);
     };
 
     return pc;
   };
 
-  // Host or Peer initiates call with tracks
+  // Host or Peer initiates call with deduplicated tracks
   const initiatePeerConnection = async (targetSocketId, movieStream, voiceStream) => {
     let pc = peerConnectionsRef.current.get(targetSocketId);
     if (!pc) {
@@ -212,17 +238,28 @@ export function useWebRTC({ roomId, userName, isHost }) {
       peerConnectionsRef.current.set(targetSocketId, pc);
     }
 
-    // Add movie stream tracks if available
+    // Deduplicate: never add a track that is already attached to a sender
+    const existingTrackIds = new Set(
+      (typeof pc.getSenders === 'function' ? pc.getSenders() : [])
+        .map((sender) => sender.track?.id)
+        .filter(Boolean)
+    );
+
     if (movieStream) {
       movieStream.getTracks().forEach((track) => {
-        pc.addTrack(track, movieStream);
+        if (!existingTrackIds.has(track.id)) {
+          pc.addTrack(track, movieStream);
+          existingTrackIds.add(track.id);
+        }
       });
     }
 
-    // Add voice microphone stream tracks if available
     if (voiceStream) {
       voiceStream.getTracks().forEach((track) => {
-        pc.addTrack(track, voiceStream);
+        if (!existingTrackIds.has(track.id)) {
+          pc.addTrack(track, voiceStream);
+          existingTrackIds.add(track.id);
+        }
       });
     }
 
@@ -302,7 +339,6 @@ export function useWebRTC({ roomId, userName, isHost }) {
         setIsVoiceActive(true);
         setIsMicMuted(false);
 
-        // Add voice track to all active peer connections
         peerConnectionsRef.current.forEach(async (pc, targetSocketId) => {
           await initiatePeerConnection(targetSocketId, currentStreamRef.current, micStream);
         });
@@ -315,7 +351,6 @@ export function useWebRTC({ roomId, userName, isHost }) {
         setTimeout(() => setSyncToast(null), 3000);
       }
     } else {
-      // Toggle mute/unmute
       if (micStreamRef.current) {
         const audioTrack = micStreamRef.current.getAudioTracks()[0];
         if (audioTrack) {
@@ -328,6 +363,7 @@ export function useWebRTC({ roomId, userName, isHost }) {
 
   // Update Jitter Buffer Playout Delay Hint (Option A)
   const updateBufferDelay = (delaySecs) => {
+    bufferDelayRef.current = delaySecs;
     setBufferDelay(delaySecs);
     peerConnectionsRef.current.forEach((pc) => {
       applyJitterBufferDelay(pc, delaySecs);

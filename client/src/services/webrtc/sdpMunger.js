@@ -1,30 +1,40 @@
 /**
  * @file sdpMunger.js
  * @description Modifies WebRTC Session Description Protocol (SDP) strings.
- * 
+ *
  * WHY IS THIS NEEDED?
  * By default, browsers optimize WebRTC audio for voice calls (32kbps Mono).
  * They aggressively filter out background noise, which cuts off movie soundtracks and bass.
- * 
+ *
  * SDP MUNGING SOLUTION:
- * We intercept the SDP text and append flags directly to the Opus codec:
- * - stereo=1: Enables 2-channel stereo.
- * - sprop-stereo=1: Informs remote peer that stereo audio is arriving.
- * - maxaveragebitrate=262144: Unlocks 256 kbps (lossless perception quality).
- * - cbr=1: Constant Bitrate to avoid jitter during explosive movie scenes.
- * - b=AS:8000: Allocates up to 8 Mbps for high-framerate 1080p60 video.
+ * We locate ONLY the Opus audio payload type from `a=rtpmap:<pt> opus/48000`
+ * and append high-fidelity flags to its specific `a=fmtp:<pt>` line without
+ * ever touching video codec fmtp lines (which would break Android/iOS H.264/VP9 decoders).
  */
 
 export function enhanceAudioSDP(sdp) {
   if (!sdp) return sdp;
   let modifiedSdp = sdp;
 
-  // 1. Inject Stereo & 256kbps parameters into Opus audio description line
-  if (modifiedSdp.includes('opus/48000')) {
-    modifiedSdp = modifiedSdp.replace(
-      /(a=fmtp:\d+ [^\r\n]+)/g,
-      '$1;stereo=1;sprop-stereo=1;maxaveragebitrate=262144;cbr=1;maxplaybackrate=48000'
-    );
+  // 1. Target ONLY the Opus payload type so video fmtp lines remain untouched
+  const opusMatch = modifiedSdp.match(/a=rtpmap:(\d+) opus\/48000/i);
+  if (opusMatch) {
+    const opusPayloadType = opusMatch[1];
+    const fmtpRegex = new RegExp(`(a=fmtp:${opusPayloadType} [^\\r\\n]+)`, 'g');
+    const opusParams = 'stereo=1;sprop-stereo=1;maxaveragebitrate=262144;cbr=1;maxplaybackrate=48000';
+
+    if (fmtpRegex.test(modifiedSdp)) {
+      modifiedSdp = modifiedSdp.replace(fmtpRegex, (match) => {
+        if (match.includes('maxaveragebitrate=')) return match;
+        return `${match};${opusParams}`;
+      });
+    } else {
+      const rtpmapRegex = new RegExp(`(a=rtpmap:${opusPayloadType} opus\\/48000[^\\r\\n]*\\r\\n)`, 'i');
+      modifiedSdp = modifiedSdp.replace(
+        rtpmapRegex,
+        `$1a=fmtp:${opusPayloadType} minptime=10;useinbandfec=1;${opusParams}\r\n`
+      );
+    }
   }
 
   // 2. Inject 8 Mbps bandwidth allocation for 1080p60 video line

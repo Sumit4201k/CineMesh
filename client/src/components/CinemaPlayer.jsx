@@ -18,7 +18,6 @@ import {
   Mic,
   MicOff,
   ShieldCheck,
-  Headphones,
 } from 'lucide-react';
 import { Button } from './ui/Button';
 import { Badge } from './ui/Badge';
@@ -27,10 +26,10 @@ import { formatTime } from '../utils/formatTime';
 /**
  * @file CinemaPlayer.jsx
  * @description Advanced Cinema Video Player with:
+ * - Android / Mobile Autoplay Policy Unlock Banner ("Tap to Enable Sound")
+ * - Auto-recovery on stalled video & tab visibility change
+ * - Safe Jitter Buffer Options (0.5s, 1.0s, 2.0s; 3.5s removed)
  * - Dual Audio Tracks: Movie Audio (Stereo 256kbps) + Voice Call Mic (AEC Mono)
- * - Jitter Buffer Tuning (Option A playoutDelayHint)
- * - Decentralized Play/Pause & Scrubbing Timeline
- * - In-Player Floating Message Toasts
  */
 export function CinemaPlayer({
   mediaStream,
@@ -60,6 +59,7 @@ export function CinemaPlayer({
   const [showControls, setShowControls] = useState(true);
   const [showChatPopups, setShowChatPopups] = useState(true);
   const [showBufferMenu, setShowBufferMenu] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const controlsTimeoutRef = useRef(null);
 
   // Time & Seeking states
@@ -67,31 +67,98 @@ export function CinemaPlayer({
   const [duration, setDuration] = useState(0);
   const [isSeeking, setIsSeeking] = useState(false);
 
-  // Mount incoming remote stream for viewers
+  // Mount incoming remote stream for viewers with autoplay block detection
   useEffect(() => {
     if (!isHost && remoteVideoRef.current && mediaStream) {
-      remoteVideoRef.current.srcObject = mediaStream;
-      remoteVideoRef.current.play().catch((err) => {
-        console.warn('Autoplay waiting for user gesture:', err);
-      });
+      const videoEl = remoteVideoRef.current;
+      videoEl.srcObject = mediaStream;
+      const playPromise = videoEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err) => {
+          console.warn('Autoplay waiting for user gesture:', err);
+          setAudioBlocked(true);
+        });
+      }
     }
   }, [mediaStream, isHost]);
 
-  // Handle remote voice chat audio elements (plays friends' voices)
+  // Handle remote voice chat audio elements & detect mobile autoplay blocks
   useEffect(() => {
+    // Clean up disconnected peers
+    voiceAudiosRef.current.forEach((audioEl, socketId) => {
+      if (!remoteVoiceStreams.has(socketId)) {
+        audioEl.pause();
+        audioEl.srcObject = null;
+        voiceAudiosRef.current.delete(socketId);
+      }
+    });
+
     remoteVoiceStreams.forEach((stream, socketId) => {
       let audioEl = voiceAudiosRef.current.get(socketId);
       if (!audioEl) {
         audioEl = new Audio();
         audioEl.autoplay = true;
+        audioEl.playsInline = true;
         voiceAudiosRef.current.set(socketId, audioEl);
       }
       if (audioEl.srcObject !== stream) {
         audioEl.srcObject = stream;
-        audioEl.play().catch(() => {});
+        const playPromise = audioEl.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(() => {
+            setAudioBlocked(true);
+          });
+        }
       }
     });
   }, [remoteVoiceStreams]);
+
+  // Tab visibility & stalled video auto-recovery for viewers
+  useEffect(() => {
+    if (isHost) return;
+    const videoEl = remoteVideoRef.current;
+    if (!videoEl) return;
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && videoEl.srcObject && videoEl.paused) {
+        videoEl.play().catch(() => {});
+      }
+    };
+
+    const handleWaiting = () => {
+      setTimeout(() => {
+        if (videoEl.srcObject && videoEl.paused) {
+          videoEl.play().catch(() => {});
+        }
+      }, 1500);
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    videoEl.addEventListener('waiting', handleWaiting);
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      videoEl.removeEventListener('waiting', handleWaiting);
+    };
+  }, [isHost, mediaStream]);
+
+  // Unlock all video & voice audio elements on user tap (Android/iOS fix)
+  const handleEnableSound = async () => {
+    try {
+      if (remoteVideoRef.current && remoteVideoRef.current.srcObject) {
+        remoteVideoRef.current.muted = false;
+        await remoteVideoRef.current.play();
+      }
+      for (const audioEl of voiceAudiosRef.current.values()) {
+        audioEl.muted = false;
+        await audioEl.play().catch(() => {});
+      }
+      setIsMuted(false);
+      setAudioBlocked(false);
+    } catch (err) {
+      console.warn('Could not unlock sound:', err);
+    }
+  };
 
   // Track time updates for local video playback (Host Mode)
   useEffect(() => {
@@ -324,6 +391,21 @@ export function CinemaPlayer({
         />
       )}
 
+      {/* Android / Mobile Autoplay Blocked Unlock Banner */}
+      {audioBlocked && !isHost && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+          <Button
+            onClick={handleEnableSound}
+            variant="cyan"
+            size="lg"
+            icon={Volume2}
+            className="shadow-cyan-glow animate-pulse"
+          >
+            Tap to Enable Sound
+          </Button>
+        </div>
+      )}
+
       {/* Standby screen when not broadcasting */}
       {!mediaStream && !localVideoRef?.current?.srcObject && !localVideoRef?.current?.src && (
         <div className="absolute inset-0 flex flex-col items-center justify-center p-6 text-center bg-radial from-brand-card/70 to-black pointer-events-none">
@@ -387,7 +469,7 @@ export function CinemaPlayer({
           <Badge variant="live" icon={Radio}>1080p 60fps</Badge>
           <Badge variant="cyan" icon={Sparkles}>Hi-Fi Stereo 256kbps</Badge>
 
-          {/* Jitter Buffer Badge & Quick Toggle (Option A) */}
+          {/* Jitter Buffer Badge & Quick Toggle (Safe 0.5s, 1.0s, 2.0s options) */}
           <div className="relative">
             <button
               onClick={() => setShowBufferMenu(!showBufferMenu)}
@@ -399,25 +481,25 @@ export function CinemaPlayer({
             </button>
 
             {showBufferMenu && (
-              <div className="absolute top-8 left-0 z-40 bg-brand-card border border-brand-border rounded-xl p-2 shadow-2xl flex flex-col gap-1 w-36 text-xs font-mono">
+              <div className="absolute top-8 left-0 z-40 bg-brand-card border border-brand-border rounded-xl p-2 shadow-2xl flex flex-col gap-1 w-40 text-xs font-mono">
                 <span className="text-[10px] text-neutral-400 px-2 py-0.5">Jitter Buffer</span>
+                <button
+                  onClick={() => { onUpdateBufferDelay && onUpdateBufferDelay(0.5); setShowBufferMenu(false); }}
+                  className={`px-2 py-1 rounded text-left ${bufferDelay === 0.5 ? 'bg-brand-purple text-white' : 'hover:bg-brand-canvas text-neutral-300'}`}
+                >
+                  0.5s (Ultra-Fast)
+                </button>
                 <button
                   onClick={() => { onUpdateBufferDelay && onUpdateBufferDelay(1.0); setShowBufferMenu(false); }}
                   className={`px-2 py-1 rounded text-left ${bufferDelay === 1.0 ? 'bg-brand-purple text-white' : 'hover:bg-brand-canvas text-neutral-300'}`}
                 >
-                  1.0s (Fastest)
+                  1.0s (Balanced)
                 </button>
                 <button
                   onClick={() => { onUpdateBufferDelay && onUpdateBufferDelay(2.0); setShowBufferMenu(false); }}
                   className={`px-2 py-1 rounded text-left ${bufferDelay === 2.0 ? 'bg-brand-purple text-white' : 'hover:bg-brand-canvas text-neutral-300'}`}
                 >
-                  2.0s (Balanced)
-                </button>
-                <button
-                  onClick={() => { onUpdateBufferDelay && onUpdateBufferDelay(3.5); setShowBufferMenu(false); }}
-                  className={`px-2 py-1 rounded text-left ${bufferDelay === 3.5 ? 'bg-brand-purple text-white' : 'hover:bg-brand-canvas text-neutral-300'}`}
-                >
-                  3.5s (Smooth Wi-Fi)
+                  2.0s (Smooth Wi-Fi)
                 </button>
               </div>
             )}
